@@ -400,6 +400,7 @@ class Model {
   // stack4 (the certified head's counters; false: off): steps, rows checked against the full head, mismatches,
   // surviving CTAs (sum), the largest |coarse - exact| / bound seen (float bits), the most CTAs of a step, forced steps
   bool cert_stats(uint32_t out[8]) const;
+  void prepare_sample_graphs();
   // stack4 (DSGB10_MH_DUMP): step n's rows of main_hidden [kMaxSessRows][15360] bf16 in pinned memory (valid once
   // wait(n) returned, until step n + 4 runs); null: off or not this rank
   const uint16_t* mh_dump(uint64_t n) const;

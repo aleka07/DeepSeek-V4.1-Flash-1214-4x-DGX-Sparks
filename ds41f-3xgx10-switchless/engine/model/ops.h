@@ -125,7 +125,7 @@ struct SampleRow {
   float value;     // what won: the logit (greedy, top-k / top-p) or the Gumbel-perturbed logit / T
   uint32_t flags;  // kSampApprox: the kept candidates reached past the exactly known ones
 };
-enum : uint32_t { kSampApprox = 1, kSampNumerical = 2 };
+enum : uint32_t { kSampApprox = 1, kSampNumerical = 2, kSampBad = kSampApprox | kSampNumerical };
 // One step's result in pinned memory (a ring of kOutSlots, by StepIn::step), the same on every rank. Its
 // rows are the step's, up to kMaxRows (a batch step's) or kMaxSessRows (one session's).
 struct SampleOut {
@@ -184,8 +184,10 @@ struct SpecState {
 // Certified-head top-p tail verification context passed to sample() when DSGB10_CERT runs on T > 0 top-p rows.
 struct CertSample {
   const uint32_t* active = nullptr;   // device flag: 1 if cert_head ran on this step
-  const float* clog = nullptr;        // coarse FP8 logits [R][kVocabPart]
-  const float* B = nullptr;           // per-row error bound [kVocabPart]
+  const float* clog = nullptr;        // coarse FP8/FP4 logits [R][vocab_n(rank)]
+  const float* B = nullptr;           // FP8 per-row error bound [vocab_n(rank)]
+  const float* B4 = nullptr;          // FP4 per-row error bound [vocab_n(rank)] when R <= fp4_max_r
+  int fp4_max_r = 0;                  // max R using FP4 coarse head
   const float* xn = nullptr;          // per-row hidden norm bound [R]
   const uint8_t* mask = nullptr;      // surviving 16-row CTA mask [kVocabPart/16]
   const comm::ArgMax* gcand = nullptr;// global lower bound M_lo per row
@@ -196,10 +198,30 @@ struct CertSample {
   bool fb_switch = false;             // false: If handle (0/1); true: Switch handle (0=skip, 1=r8, 2=r16)
 };
 
-// kLowRows, a batch graph's kMaxRows).
+// Exact full-vocab sampling recovery context passed to sample() and sample_exact_recover().
+// When any row fails single-exchange boundary certification (or encounters degenerate candidate
+// overflow / untruncated Gumbel range overflow), k_sample records the row bit in mask, saves
+// rank-0 ctl, sets h_exact = 1 without mutating SpecState or publishing o.seq, and
+// sample_exact_recover() gathers only flagged rows into lgath and finalizes the step with 0
+// kSampApprox publications.
+struct ExactSample {
+  uint64_t* mask = nullptr;           // device bitmask of rows needing exact recovery (bit b = row b)
+  uint32_t* ctl_save = nullptr;       // device scratch: saved rank-0 control word across conditional boundary
+  uint64_t* stats = nullptr;          // device counter [1]: total exact recovery kernel executions
+  cudaGraphConditionalHandle h_exact{};
+  bool has_hexact = false;
+};
+
+// kLowRows, kDecodeRows, or kMaxRows (row_budget).
 void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint32_t* ctl,
             SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss = nullptr,
-            int max_rows = kDecodeRows, CertSample cert = {});
+            int max_rows = kDecodeRows, CertSample cert = {}, ExactSample exact = {});
+
+// Full-vocab exact 192-bit recovery for rows flagged in exact.mask; gathers flagged rows into lgath
+// (respecting uneven per-rank vocab_n(rank) stride), resolves exact top-k / top-p / Gumbel /
+// uniform-CDF / top_logprobs, and finalizes the step.
+void sample_exact_recover(const comm::DevChannel& ch, const float* logits, float* lgath, const StepIn* in,
+                          SampleOut* outs, int32_t* fb, SpecState* ss, ExactSample exact, cudaStream_t s);
 
 // x [R][4][5120] = embed[tokens[r]] in every copy; pre_mix [R][4] = (1, 0, 0, 0).
 void embed(const bf16* table, const int* tokens, int R, bf16* x, float* pre_mix, cudaStream_t s);

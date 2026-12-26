@@ -1827,7 +1827,7 @@ uint64_t Model::Impl::prefill_paired(int a, int M, const Sampling* sp, int handl
     const int vn = vocab_n(rank);
     if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, vn, kDim, logits, nullptr, chead, st);
     else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, vn, kDim, logits, nullptr, chead, st);
-    ops::sample(ch, logits, vocab_lo(rank), in_d, ctl_h, out_h, fb, samp_ctr, st);
+    run_sample_eager(kDecodeRows);
     n_steps = n + 1;
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[3], st));
@@ -1984,7 +1984,7 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     const int vn = vocab_n(rank);
     if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, vn, kDim, logits, nullptr, chead, st);
     else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, vn, kDim, logits, nullptr, chead, st);
-    ops::sample(ch, logits, vocab_lo(rank), in_d, ctl_h, out_h, fb, samp_ctr, st);
+    run_sample_eager(kDecodeRows);
     n_steps = n + 1;
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[3], st));
@@ -2097,7 +2097,7 @@ uint64_t Model::Impl::prefill_ced_replay(int P, const Sampling& sp, int handle, 
     const int vn = vocab_n(rank);
     if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, vn, kDim, logits, nullptr, chead, st);
     else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, vn, kDim, logits, nullptr, chead, st);
-    ops::sample(ch, logits, vocab_lo(rank), in_d, ctl_h, out_h, fb, samp_ctr, st);
+    run_sample_eager(kDecodeRows);
     n_steps = n + 1;
   }
   CUDA_CHECK(cudaEventRecord(ev_pf[3], st));

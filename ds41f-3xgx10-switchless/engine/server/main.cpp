@@ -751,6 +751,7 @@ int main(int argc, char** argv) {
   const std::string disk_tag = a.disk_tag.empty() ? "" : "." + a.disk_tag;
   const std::string disk_base = disk_dir + "/rank" + std::to_string(a.rank) + disk_tag;
   if (a.mode == "serve") {
+    m.prepare_sample_graphs();
     if (a.spec) m.spec_graphs();
     const double gib = 1073741824.0;
     // the store's disk tier first, as its staging is pinned host memory: each rank offers its directory's

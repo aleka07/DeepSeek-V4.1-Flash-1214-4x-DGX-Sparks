@@ -165,6 +165,17 @@ struct Model::Impl {
   ops::SampleOut* out_h;     // pinned ring [kOutSlots]
   uint32_t* ctl_h;           // pinned: rank 0's control word
   uint32_t* samp_ctr;        // device: the sampler's completion count
+  uint64_t* exact_mask = nullptr;  // device: bitmask of rows needing exact full-vocab recovery
+  uint32_t* exact_ctl = nullptr;   // device: saved rank-0 control word for exact recovery branch
+  uint64_t* exact_stats = nullptr; // device: count of exact recovery executions
+  std::map<int, cudaGraphExec_t> sample_graphs;  // reusable sampler + exact-IF graphs for eager/prefill
+  ops::ExactSample exact_sample_ctx(cudaGraphConditionalHandle h_exact, bool has_hexact) const {
+    return ops::ExactSample{exact_mask, exact_ctl, exact_stats, h_exact, has_hexact};
+  }
+  cudaGraphNode_t add_exact_recover_node(cudaGraph_t g, const std::vector<cudaGraphNode_t>& deps,
+                                         cudaGraphConditionalHandle h_exact, ops::SpecState* ss);
+  cudaGraphExec_t ensure_sample_graph(int max_rows);
+  void run_sample_eager(int max_rows);
   uint64_t n_steps = 0;      // launched
   int pos_stride = 1;        // Model::set_pos_stride (bench)
   int pos_group = 1;         // its runs of consecutive rows

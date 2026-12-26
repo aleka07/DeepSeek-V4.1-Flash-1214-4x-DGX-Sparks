@@ -361,19 +361,15 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     bool stop = false;
     int u = 0;
     for (int j = 0; j < o.rows && !stop; ++j) {
-      if (o.row[j].flags & model::ops::kSampNumerical) {
-        std::fprintf(stderr, "ERROR: numerical corruption detected on solo row (pos=%d); quarantining request\n",
-                     o.pos0 + j);
+      if (o.row[j].flags & model::ops::kSampBad) {
+        std::fprintf(stderr,
+                     "ERROR: uncertified/numerical row detected on solo spec (flags=0x%x, pos=%d, T=%.3f, p=%.3f); "
+                     "quarantining request\n",
+                     o.row[j].flags, o.pos0 + j, c.sp.temperature, c.sp.top_p);
         stop = true, e.why = kEndNumerical;
         break;
       }
       const int32_t t = o.row[j].token;
-      if (o.row[j].flags & model::ops::kSampApprox) {
-        static uint64_t approx_cnt = 0;
-        if (++approx_cnt <= 5 || (approx_cnt & (approx_cnt - 1)) == 0)
-          std::fprintf(stderr, "WARN: published kSampApprox row (total=%llu, pos=%d, tok=%d, T=%.3f, p=%.3f)\n",
-                       (unsigned long long)approx_cnt, o.pos0 + j, t, c.sp.temperature, c.sp.top_p);
-      }
       if (on) on(e.sampled, o, j);
       ++e.sampled, ++u;
       toks.push_back(t);
@@ -606,7 +602,27 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
     const model::SampleOut& o = m.wait(first + i);
     wd.started = 0;
     g_t_wait.push_back(now_s());
-    const int32_t t = o.row[0].token;
+    const uint32_t fl0 = o.row[0].flags;
+    const bool bad_row = (fl0 & model::ops::kSampBad) != 0;
+    const int32_t t = bad_row ? 0 : o.row[0].token;
+    if (bad_row) {
+      std::fprintf(stderr,
+                   "ERROR: uncertified/numerical row detected on ordinary solo (flags=0x%x, pos=%d); quarantining request\n",
+                   fl0, c.pos0 + i);
+      if (c.ahead && i + 1 < launched) m.engram_late(c.pos0 + i + 1, 1, &t);
+      g_t_late.push_back(now_s());
+      e.why = kEndNumerical;
+      if (i + 1 < launched) {
+        wd.started = now_s();
+        m.wait(first + i + 1);
+        wd.started = 0;
+        e.fed = i + 2, e.last = t;
+      } else {
+        e.fed = i + 1, e.last = fed;
+      }
+      e.written = c.pos0 + e.fed;
+      return e;
+    }
     if (on) on(i, o, 0);
     e.sampled = i + 1;
     if (!c.ahead && i + 1 <= c.max_new && may_run(i + 1)) {  // diagnostics: launch only now
@@ -712,19 +728,36 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
     if (!q.empty()) {  // the step queued behind this one feeds its samples: their Engram lookups
       const Step& nx = q.front();
       int32_t t[model::kMaxRows];
-      for (int r = 0; r < nx.R; ++r) t[r] = o.row[row_of[nx.ent[r]]].token;
+      for (int r = 0; r < nx.R; ++r) {
+        const int sr = row_of[nx.ent[r]];
+        const bool bad_r = (o.row[sr].flags & model::ops::kSampBad) != 0;
+        t[r] = bad_r ? 0 : o.row[sr].token;
+      }
       m.engram_late_batch(t);
     }
     g_t_late.push_back(now_s());
     for (int r = 0; r < s.R; ++r) {
       const int k = s.ent[r];
       BatchEnd& x = end[k];
+      const bool bad_r = (o.row[r].flags & model::ops::kSampBad) != 0;
       if (ending[k]) {  // its row behind its end: the KV counts; the sample too on a pause, within max_new
-        if (x.why == kEndPause && x.sampled < e[k].max_new) {
+        if (x.why == kEndPause && x.sampled < e[k].max_new && !bad_r) {
           if (on) on(k, o, r);
           ++x.sampled;
+        } else if (bad_r) {
+          std::fprintf(stderr,
+                       "ERROR: uncertified/numerical row detected on ending batch entry %d (flags=0x%x); quarantining\n",
+                       k, o.row[r].flags);
+          x.why = kEndNumerical;
         }
         live[k] = 0, ending[k] = 0, x.fed = launched[k];
+        continue;
+      }
+      if (bad_r) {
+        std::fprintf(stderr,
+                     "ERROR: uncertified/numerical row detected on ordinary batch entry %d (flags=0x%x); quarantining\n",
+                     k, o.row[r].flags);
+        stop(k, kEndNumerical);
         continue;
       }
       const int32_t t = o.row[r].token;
@@ -1162,19 +1195,15 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       int u = 0;
       for (int j = 0; j < er && !stop; ++j) {
         const int r = r0 + j;
-        if (o.row[r].flags & model::ops::kSampNumerical) {
-          std::fprintf(stderr, "ERROR: numerical corruption detected on batch entry %d (pos=%d); quarantining request\n",
-                       k, p0 + j);
+        if (o.row[r].flags & model::ops::kSampBad) {
+          std::fprintf(stderr,
+                       "ERROR: uncertified/numerical row detected on batch spec entry %d (flags=0x%x, pos=%d, T=%.3f, p=%.3f); "
+                       "quarantining request\n",
+                       k, o.row[r].flags, p0 + j, e[k].sp.temperature, e[k].sp.top_p);
           stop = true, d.why = kEndNumerical;
           break;
         }
         const int32_t t = o.row[r].token;
-        if (o.row[r].flags & model::ops::kSampApprox) {
-          static uint64_t approx_bcnt = 0;
-          if (++approx_bcnt <= 5 || (approx_bcnt & (approx_bcnt - 1)) == 0)
-            std::fprintf(stderr, "WARN: published batch kSampApprox row (total=%llu, pos=%d, tok=%d, T=%.3f, p=%.3f)\n",
-                         (unsigned long long)approx_bcnt, p0 + j, t, e[k].sp.temperature, e[k].sp.top_p);
-        }
         if (on) on(k, o, r);
         ++d.sampled, ++u, ++stats.emitted;
         toks[k].push_back(t);

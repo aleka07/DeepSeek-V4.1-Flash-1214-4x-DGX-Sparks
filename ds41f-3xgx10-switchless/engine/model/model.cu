@@ -354,6 +354,12 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   out_h = halloc<ops::SampleOut>(ops::kOutSlots);
   ctl_h = halloc<uint32_t>(1);
   samp_ctr = dalloc<uint32_t>(1);
+  exact_mask = dalloc<uint64_t>(1);
+  exact_ctl = dalloc<uint32_t>(1);
+  exact_stats = dalloc<uint64_t>(1);
+  CUDA_CHECK(cudaMemsetAsync(exact_mask, 0, sizeof(uint64_t), st));
+  CUDA_CHECK(cudaMemsetAsync(exact_ctl, 0, sizeof(uint32_t), st));
+  CUDA_CHECK(cudaMemsetAsync(exact_stats, 0, sizeof(uint64_t), st));
   for (auto& e : ev_beg) CUDA_CHECK(cudaEventCreate(&e));
   for (auto& e : ev_end) CUDA_CHECK(cudaEventCreate(&e));
   for (auto& e : ev_pf) CUDA_CHECK(cudaEventCreate(&e));
@@ -379,6 +385,10 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
 
 Model::Impl::~Impl() {
   for (auto& g : graphs) cudaGraphExecDestroy(g.second);
+  for (auto& g : sample_graphs) cudaGraphExecDestroy(g.second);
+  if (exact_mask) cudaFree(exact_mask);
+  if (exact_ctl) cudaFree(exact_ctl);
+  if (exact_stats) cudaFree(exact_stats);
   for (auto& w : lw) {
     if (w.moe.c1.indexed_exceptions) cudaFree(const_cast<uint8_t*>(w.moe.s1));
     if (w.moe.c2.indexed_exceptions) cudaFree(const_cast<uint8_t*>(w.moe.s2));
@@ -1339,19 +1349,75 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
   return o;
 }
 
+cudaGraphNode_t Model::Impl::add_exact_recover_node(cudaGraph_t g, const std::vector<cudaGraphNode_t>& deps,
+                                                    cudaGraphConditionalHandle h_exact, ops::SpecState* ss) {
+  cudaGraphNodeParams ep{};
+  ep.type = cudaGraphNodeTypeConditional;
+  ep.conditional.handle = h_exact;
+  ep.conditional.type = cudaGraphCondTypeIf;
+  ep.conditional.size = 1;
+  cudaGraphNode_t enode = nullptr;
+  CUDA_CHECK(cudaGraphAddNode(&enode, g, deps.data(), nullptr, deps.size(), &ep));
+  cudaGraph_t cap = nullptr;
+  CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, ep.conditional.phGraph_out[0], nullptr, nullptr, 0,
+                                           cudaStreamCaptureModeThreadLocal));
+  ops::sample_exact_recover(ch, logits, lgath, in_d, out_h, fb, ss, exact_sample_ctx(h_exact, true), st);
+  CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+  return enode;
+}
+
+cudaGraphExec_t Model::Impl::ensure_sample_graph(int max_rows) {
+  auto it = sample_graphs.find(max_rows);
+  if (it != sample_graphs.end()) return it->second;
+  cudaGraph_t g, cap;
+  CUDA_CHECK(cudaGraphCreate(&g, 0));
+  cudaGraphConditionalHandle h_exact{};
+  CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_exact, g, 0, cudaGraphCondAssignDefault));
+  CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+  ops::sample(ch, logits, vocab_lo(rank), in_d, ctl_h, out_h, fb, samp_ctr, st, nullptr, max_rows, {},
+              exact_sample_ctx(h_exact, true));
+  cudaStreamCaptureStatus cs;
+  const cudaGraphNode_t* deps = nullptr;
+  size_t nd = 0;
+  CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
+  const std::vector<cudaGraphNode_t> sdeps(deps, deps + nd);
+  CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+  add_exact_recover_node(g, sdeps, h_exact, nullptr);
+  cudaGraphExec_t e;
+  CUDA_CHECK(cudaGraphInstantiate(&e, g, cudaGraphInstantiateFlagUseNodePriority));
+  CUDA_CHECK(cudaGraphDestroy(g));
+  return sample_graphs.emplace(max_rows, e).first->second;
+}
+
+void Model::Impl::run_sample_eager(int max_rows) {
+  CUDA_CHECK(cudaGraphLaunch(ensure_sample_graph(max_rows), st));
+}
+
 cudaGraphExec_t Model::Impl::graph(int R, int ctx) {
   const auto key = std::make_pair(R, ctx);
   const auto it = graphs.find(key);
   if (it != graphs.end()) return it->second;
-  cudaGraph_t g;
-  CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+  cudaGraph_t g, cap;
+  CUDA_CHECK(cudaGraphCreate(&g, 0));
+  cudaGraphConditionalHandle h_exact{};
+  CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_exact, g, 0, cudaGraphCondAssignDefault));
+  CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
   // copy drafts, test only (DSGB10_TF_SOLO=1 with DSGB10_EXACT_SOLO; the tool's teacher-forced runs of ONE session, --batch-tf with
   // DSGB10_TF_SESSROWS): a wide given step runs what the batch step graph's solo bodies run. Never set in serve.
   static const bool tf_solo = getenv("DSGB10_TF_SOLO") && atoi(getenv("DSGB10_TF_SOLO")) > 0;
   g_xbody = tf_solo && exact_solo() && R > kDecodeRows;
-  forward(R, ctx, 0, nullptr, 0);
+  ops::step_in(in_h, in_ctr, fb, in_d, st);
+  forward_rows(R, ctx, 0, nullptr, 0);
+  ops::sample(ch, logits, vocab_lo(rank), in_d, ctl_h, out_h, fb, samp_ctr, st, nullptr, ops::row_budget(R), {},
+              exact_sample_ctx(h_exact, true));
   g_xbody = false;
-  CUDA_CHECK(cudaStreamEndCapture(st, &g));
+  cudaStreamCaptureStatus cs;
+  const cudaGraphNode_t* deps = nullptr;
+  size_t nd = 0;
+  CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
+  const std::vector<cudaGraphNode_t> sdeps(deps, deps + nd);
+  CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+  add_exact_recover_node(g, sdeps, h_exact, nullptr);
   cudaGraphExec_t e;
   CUDA_CHECK(cudaGraphInstantiate(&e, g, cudaGraphInstantiateFlagUseNodePriority));
   CUDA_CHECK(cudaGraphDestroy(g));
@@ -1363,15 +1429,17 @@ void Model::Impl::forward(int R, int ctx, uint32_t flags, Sink* sink, int pos0) 
   ops::step_in(in_h, in_ctr, fb, in_d, st);
   forward_rows(R, ctx, flags, sink, pos0);
   // the sampler's grid by the row budget: a step of at most 8 rows launches what it did before B4
-  ops::sample(ch, logits, vocab_lo(rank), in_d, ctl_h, out_h, fb, samp_ctr, st, nullptr, ops::row_budget(R));
+  run_sample_eager(ops::row_budget(R));
 }
 
 // ---- stack4 + neon: the certified head (greedy, untruncated Gumbel-max, and certified top-p; R <= 16) --------------
 namespace {
 constexpr int kCertRowsCta = 16;                       // the head GEMV's output rows per CTA (chead: mt 2, wn 1)
 constexpr int kCertCtas = kVocabPart / kCertRowsCta;
+constexpr int kCertMaskBytes = (kCertCtas + 3) / 4 * 4;  // 32-bit aligned for atomicOr in k_cert_mask
 constexpr int kCertRows = kDecodeRows;                 // 16: supports C=1 (1..8) and batch (1..16)
-static_assert(kVocabPart % kCertRowsCta == 0 && kMaxSessRows <= kCertRows && (kCertRows % 2 == 0), "cert");
+static_assert(kVocabPart % kCertRowsCta == 0 && vocab_n(kRanks - 1) % kCertRowsCta == 0 &&
+              kMaxSessRows <= kCertRows && (kCertRows % 2 == 0), "cert");
 
 // Must stay bit-identical to sample.cu's mix64 / gumbel!
 __device__ __forceinline__ uint64_t cert_mix64(uint64_t x) {
@@ -1493,23 +1561,44 @@ __global__ void __launch_bounds__(1024) k_cert_mask(const float* C, const float*
   const uint64_t base = cert_mix64(sp.seed) ^ ((uint64_t)(uint32_t)in->pos[b] * 0x9E3779B97F4A7C15ull);
   const float* c = C + (size_t)b * vlen;
   float* l = logits + (size_t)b * vlen;
+  uint32_t* mask_u32 = reinterpret_cast<uint32_t*>(mask);
+  const int lane = t & 31;
+  const uint32_t half_mask = (lane < 16) ? 0x0000ffffu : 0xffff0000u;
   if (mode1) {
     const float slack = 1e-3f * invT + 1e-4f;
-    for (int i = t; i < vlen; i += 1024) {
-      l[i] = -INFINITY;
-      if (all) {
-        mask[i / kCertRowsCta] = 1;
-      } else {
-        const int id = vocab0 + i;
-        const float gval = cert_gumbel(cert_mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull));
-        if (!((c[i] + n * B[i]) * invT + gval + slack < T)) mask[i / kCertRowsCta] = 1;
+    for (int i0 = 0; i0 < vlen; i0 += 1024) {
+      const int i = i0 + t;
+      const bool in_b = i < vlen;
+      bool hit = false;
+      if (in_b) {
+        l[i] = -INFINITY;
+        if (all) {
+          hit = true;
+        } else {
+          const int id = vocab0 + i;
+          const float gval = cert_gumbel(cert_mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull));
+          hit = !((c[i] + n * B[i]) * invT + gval + slack < T);
+        }
+      }
+      if (__any_sync(half_mask, hit) && (lane & 15) == 0 && in_b) {
+        const int grp = i / kCertRowsCta;
+        atomicOr(mask_u32 + (grp >> 2), 1u << (8 * (grp & 3)));
       }
     }
   } else {
     const float thresh = mode2 ? (T - fmaxf(7.5f, delta_scale * temp)) : T;
-    for (int i = t; i < vlen; i += 1024) {
-      l[i] = -INFINITY;
-      if (all || !(c[i] + n * B[i] + 1e-3f < thresh)) mask[i / kCertRowsCta] = 1;
+    for (int i0 = 0; i0 < vlen; i0 += 1024) {
+      const int i = i0 + t;
+      const bool in_b = i < vlen;
+      bool hit = false;
+      if (in_b) {
+        l[i] = -INFINITY;
+        hit = all || !(c[i] + n * B[i] + 1e-3f < thresh);
+      }
+      if (__any_sync(half_mask, hit) && (lane & 15) == 0 && in_b) {
+        const int grp = i / kCertRowsCta;
+        atomicOr(mask_u32 + (grp >> 2), 1u << (8 * (grp & 3)));
+      }
     }
   }
 }
@@ -1563,13 +1652,14 @@ __global__ void __launch_bounds__(1024) k_cert_check(const float* logits, const 
 }  // namespace
 
 ops::CertSample Model::Impl::cert_sample_ctx(cudaGraphConditionalHandle h_fb, bool has_hfb, bool fb_switch,
-                                             int max_r) const {
+                                             int /*max_r*/) const {
   ops::CertSample cs{};
   if (!cert.on) return cs;
-  const bool fp4 = cert.h4 && cert.B4 && max_r <= cert.fp4_max_r;
   cs.active = cert.active;
   cs.clog = cert.clog;
-  cs.B = fp4 ? cert.B4 : cert.B;
+  cs.B = cert.B;
+  cs.B4 = cert.B4;
+  cs.fp4_max_r = cert.fp4_max_r;
   cs.xn = cert.xn;
   cs.mask = cert.mask;
   cs.gcand = cert.gcand;
@@ -1656,7 +1746,8 @@ void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const ui
   cert.xn = dalloc<float>(kCertRows);
   cert.cand = dalloc<comm::ArgMax>(kCertRows);
   cert.gcand = dalloc<comm::ArgMax>(kCertRows);
-  cert.mask = dalloc<uint8_t>(kCertCtas);
+  cert.mask = dalloc<uint8_t>(kCertMaskBytes);
+  CUDA_CHECK(cudaMemsetAsync(cert.mask, 0, kCertMaskBytes, st));
   cert.stats = dalloc<uint32_t>(8);
   cert.active = dalloc<uint32_t>(1);
   cert.fb_flag = dalloc<uint32_t>(1);
@@ -1840,6 +1931,12 @@ bool Model::cert_stats(uint32_t out[8]) const {
   if (!d_->cert.on) return false;
   CUDA_CHECK(cudaMemcpy(out, d_->cert.stats, 32, cudaMemcpyDeviceToHost));
   return true;
+}
+void Model::prepare_sample_graphs() {
+  if (!d_->bound) return;
+  d_->ensure_sample_graph(ops::kLowRows);
+  d_->ensure_sample_graph(kDecodeRows);
+  d_->ensure_sample_graph(kMaxRows);
 }
 int Model::rank() const { return d_->rank; }
 cudaStream_t Model::stream() const { return d_->st; }

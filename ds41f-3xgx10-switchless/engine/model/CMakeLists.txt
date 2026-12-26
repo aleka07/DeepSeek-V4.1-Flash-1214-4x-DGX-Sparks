@@ -1,4 +1,4 @@
-add_library(dsmodel STATIC model.cu ops.cu fused.cu sample.cu prefill.cu state.cu spec.cu wave_probe.cu spill.cpp attic.cpp)
+add_library(dsmodel STATIC model.cu ops.cu fused.cu sample.cu sample_recover.cu prefill.cu state.cu spec.cu wave_probe.cu spill.cpp attic.cpp)
 target_include_directories(dsmodel PUBLIC ${CMAKE_SOURCE_DIR})
 target_link_libraries(dsmodel PUBLIC dsattn dsk_kernels dsgb10_comm engram dsw_loader dspark)
 
@@ -20,5 +20,8 @@ endif()
 add_executable(sample_exact_test tests/sample_exact_test.cu)
 
 # Requires one idle GPU. Run separately under compute-sanitizer.
+add_executable(sample_recover_test tests/sample_recover_test.cu)
+target_link_libraries(sample_recover_test PRIVATE dsmodel)
+
 add_executable(kv_relocation tests/kv_relocation.cu)
 target_link_libraries(kv_relocation PRIVATE dsmodel)
